@@ -1,7 +1,7 @@
 
 package stream;
 
-import dao.QueueFlowServiceImpl;
+import dao.IQueueFlowService;
 import entity.*;
 import analytics.QueueAnalytics;
 import exception.*;
@@ -17,7 +17,7 @@ public class QueueFlowPipeline implements AutoCloseable {
 
     private static final int QUEUE_CAPACITY = 100;
 
-    private final QueueFlowServiceImpl service;
+    private final IQueueFlowService service;
 
     // Bounded queue with maximum capacity of 100 requests
     private final BlockingQueue<Request> queue =
@@ -48,7 +48,7 @@ public class QueueFlowPipeline implements AutoCloseable {
             ConcurrentHashMap.newKeySet();
 
     // Constructor
-    public QueueFlowPipeline(QueueFlowServiceImpl service) {
+    public QueueFlowPipeline(IQueueFlowService service) {
         this.service = Objects.requireNonNull(service);
     }
 
@@ -243,7 +243,7 @@ public class QueueFlowPipeline implements AutoCloseable {
                 analytics.GetSlaBreachingRequests(
                         service.getRequests(),
                         LocalDateTime.now(),
-                        QueueFlowServiceImpl.DEFAULT_SLA_TARGET_SECONDS
+                        IQueueFlowService.DEFAULT_SLA_TARGET_SECONDS
                 );
 
         for (Request request : breachingRequests) {

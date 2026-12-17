@@ -1,12 +1,3 @@
-import analytics.QueueAnalytics;
-import analytics.SkillWaitSummary;
-import dao.QueueFlowServiceImpl;
-import entity.Agent;
-import entity.Request;
-import entity.RoutingDecision;
-import entity.Skill;
-import exception.AgentNotFoundException;
-import exception.NoAgentsAvailableException;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -17,12 +8,21 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import stream.QueueFlowPipeline;
 
+import analytics.QueueAnalytics;
+import analytics.SkillWaitSummary;
+import dao.InMemoryQueueFlowService;
+import entity.Agent;
+import entity.Request;
+import entity.RoutingDecision;
+import entity.Skill;
+import exception.AgentNotFoundException;
+import exception.NoAgentsAvailableException;
+import stream.QueueFlowPipeline;
 public class Main {
 
     public static void main(String[] args) {
-        QueueFlowServiceImpl service = new QueueFlowServiceImpl();
+        InMemoryQueueFlowService service = new InMemoryQueueFlowService();
         service.addSkill(new Skill(1, "Java"));
         service.addSkill(new Skill(2, "Python"));
 
@@ -71,7 +71,7 @@ public class Main {
 
         List<Request> breaching = analytics.GetSlaBreachingRequests(
                 service.getRequests(), LocalDateTime.now(),
-                QueueFlowServiceImpl.DEFAULT_SLA_TARGET_SECONDS);
+                InMemoryQueueFlowService.DEFAULT_SLA_TARGET_SECONDS);
         System.out.println("SLA breaches: " +
                 breaching.stream().map(Request::getRequestId).toList());
 
@@ -115,7 +115,8 @@ public class Main {
         }
 
         System.out.println("\n===== LOAD SHAPE DEMONSTRATION =====");
-        QueueFlowServiceImpl loadService = new QueueFlowServiceImpl();
+        InMemoryQueueFlowService loadService =
+                new InMemoryQueueFlowService();
         loadService.addSkill(new Skill(1, "Java"));
         loadService.addSkill(new Skill(2, "Python"));
         for (int i = 1; i <= 40; i++) {

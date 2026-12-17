@@ -1,7 +1,7 @@
 
 package stream;
 
-import dao.QueueFlowServiceImpl;
+import dao.IQueueFlowService;
 import entity.Request;
 import entity.Skill;
 import java.util.List;
@@ -12,7 +12,7 @@ import java.util.concurrent.TimeUnit;
 
 public class RequestProducer implements Runnable {
 
-    private final QueueFlowServiceImpl service;
+    private final IQueueFlowService service;
     private final int customerStart;
     private final int count;
     private final BlockingQueue<Request> output;
@@ -20,7 +20,7 @@ public class RequestProducer implements Runnable {
     private final long intervalMillis;
 
     public RequestProducer(
-            QueueFlowServiceImpl service,
+            IQueueFlowService service,
             int customerStart,
             int count,
             BlockingQueue<Request> output) {
@@ -29,7 +29,7 @@ public class RequestProducer implements Runnable {
 
     // Constructor
     public RequestProducer(
-            QueueFlowServiceImpl service,
+            IQueueFlowService service,
             int customerStart,
             int count,
             BlockingQueue<Request> output,
@@ -38,7 +38,7 @@ public class RequestProducer implements Runnable {
     }
 
     public RequestProducer(
-            QueueFlowServiceImpl service,
+            IQueueFlowService service,
             int customerStart,
             int count,
             BlockingQueue<Request> output,

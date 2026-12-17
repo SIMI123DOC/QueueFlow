@@ -1,5 +1,5 @@
 import analytics.QueueAnalytics;
-import dao.QueueFlowServiceImpl;
+import dao.InMemoryQueueFlowService;
 import entity.Agent;
 import entity.ChatRequest;
 import entity.Request;
@@ -44,7 +44,7 @@ public class Sprint3AcceptanceTest {
 
     private static void testServiceExceptions()
             throws AgentNotFoundException, NoAgentsAvailableException {
-        QueueFlowServiceImpl service = new QueueFlowServiceImpl();
+        InMemoryQueueFlowService service = new InMemoryQueueFlowService();
         service.addSkill(new Skill(1, "Java"));
 
         expect(AgentNotFoundException.class,
@@ -85,7 +85,7 @@ public class Sprint3AcceptanceTest {
         check(service.RouteRequest(waiting.getRequestId()).getAgentId() == 1,
                 "An escalated request must remain eligible for routing.");
 
-        QueueFlowServiceImpl invalidRegistration = new QueueFlowServiceImpl();
+        InMemoryQueueFlowService invalidRegistration = new InMemoryQueueFlowService();
         expect(IllegalArgumentException.class,
                 () -> invalidRegistration.RegisterAgent(
                         new Agent(2, "Casey", "Agent", "Available"),
@@ -109,7 +109,7 @@ public class Sprint3AcceptanceTest {
                 Collections.emptyList(), Collections.emptyList(), 3).isEmpty(),
                 "Empty inputs should produce no wait summaries.");
 
-        QueueFlowServiceImpl service = new QueueFlowServiceImpl();
+        InMemoryQueueFlowService service = new InMemoryQueueFlowService();
         service.addSkill(new Skill(1, "Java"));
         service.addSkill(new Skill(2, "Python"));
         Request oldJava = service.SubmitRequest(1, 1, "High", "Call");
@@ -143,7 +143,7 @@ public class Sprint3AcceptanceTest {
 
     private static void testMainAnalyticsConsistency()
             throws AgentNotFoundException, NoAgentsAvailableException {
-        QueueFlowServiceImpl service = new QueueFlowServiceImpl();
+        InMemoryQueueFlowService service = new InMemoryQueueFlowService();
         service.addSkill(new Skill(1, "Java"));
         service.addSkill(new Skill(2, "Python"));
         service.RegisterAgent(new Agent(1, "John", "David", "Available"),
@@ -179,7 +179,7 @@ public class Sprint3AcceptanceTest {
 
     private static void testDuplicateAssignmentProtection()
             throws InterruptedException, ExecutionException {
-        QueueFlowServiceImpl service = new QueueFlowServiceImpl();
+        InMemoryQueueFlowService service = new InMemoryQueueFlowService();
         service.addSkill(new Skill(1, "Java"));
         service.RegisterAgent(new Agent(1, "Alex", "One", "Available"),
                 Arrays.asList(1));
@@ -207,7 +207,7 @@ public class Sprint3AcceptanceTest {
     }
 
     private static boolean tryRoute(
-            QueueFlowServiceImpl service,
+            InMemoryQueueFlowService service,
             Request request,
             CountDownLatch ready,
             CountDownLatch start) throws InterruptedException {
@@ -223,7 +223,7 @@ public class Sprint3AcceptanceTest {
 
     private static void testContinuousConsumer()
             throws InterruptedException, ExecutionException {
-        QueueFlowServiceImpl service = new QueueFlowServiceImpl();
+        InMemoryQueueFlowService service = new InMemoryQueueFlowService();
         service.addSkill(new Skill(1, "Java"));
         service.RegisterAgent(new Agent(1, "Taylor", "Agent", "Available"),
                 Arrays.asList(1));
@@ -244,11 +244,11 @@ public class Sprint3AcceptanceTest {
 
     private static void testScheduledSlaSweep()
             throws InterruptedException {
-        QueueFlowServiceImpl service = new QueueFlowServiceImpl();
+        InMemoryQueueFlowService service = new InMemoryQueueFlowService();
         service.addSkill(new Skill(1, "Java"));
         Request oldRequest = service.SubmitRequest(1, 1, "Low", "Chat");
         oldRequest.setReceivedAt(LocalDateTime.now().minusSeconds(
-                QueueFlowServiceImpl.DEFAULT_SLA_TARGET_SECONDS + 1));
+                InMemoryQueueFlowService.DEFAULT_SLA_TARGET_SECONDS + 1));
 
         try (QueueFlowPipeline pipeline = new QueueFlowPipeline(service)) {
             pipeline.start();
@@ -265,7 +265,7 @@ public class Sprint3AcceptanceTest {
 
     private static void testConcurrentNotificationFanOut()
             throws InterruptedException, ExecutionException {
-        QueueFlowServiceImpl service = new QueueFlowServiceImpl();
+        InMemoryQueueFlowService service = new InMemoryQueueFlowService();
         service.addSkill(new Skill(1, "Java"));
         service.RegisterAgent(new Agent(1, "Taylor", "Agent", "Available"),
                 Arrays.asList(1));
@@ -296,7 +296,7 @@ public class Sprint3AcceptanceTest {
     private static void testLoadLatency()
             throws InterruptedException, ExecutionException,
             AgentNotFoundException {
-        QueueFlowServiceImpl service = new QueueFlowServiceImpl();
+        InMemoryQueueFlowService service = new InMemoryQueueFlowService();
         service.addSkill(new Skill(1, "Java"));
         service.addSkill(new Skill(2, "Python"));
         for (int i = 1; i <= 40; i++) {

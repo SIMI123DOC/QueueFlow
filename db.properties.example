@@ -1,0 +1,6 @@
+hostname=localhost
+port=3306
+database=queueflowdb
+username=root
+password=ViCtory@123
+

@@ -1,405 +1,766 @@
-
 package dao;
 
-import entity.*;
-import exception.*;
+import entity.Agent;
+import entity.CallRequest;
+import entity.ChatRequest;
+import entity.EmailRequest;
+import entity.Request;
+import entity.RoutingDecision;
+import entity.Skill;
+import exception.AgentNotFoundException;
+import exception.NoAgentsAvailableException;
+import util.DBConnection;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.LocalDateTime;
-import java.util.*;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 
 public class QueueFlowServiceImpl implements IQueueFlowService {
 
-    public static final long DEFAULT_SLA_TARGET_SECONDS = 30;
+    public static final long DEFAULT_SLA_TARGET_SECONDS =
+            IQueueFlowService.DEFAULT_SLA_TARGET_SECONDS;
 
-    private final List<Agent> agents = new ArrayList<>();
-    private final List<Skill> skills = new ArrayList<>();
-    private final List<AgentSkill> mappings = new ArrayList<>();
-    private final List<Request> requests = new ArrayList<>();
-    private final List<RoutingDecision> decisions = new ArrayList<>();
+    private static final Object CONNECTION_LOCK = new Object();
+    private static final Map<Integer, String> PAUSE_REASONS = new HashMap<>();
 
-    private final Map<Integer, String> pauseReasons = new HashMap<>();
-    private final Set<Integer> activeRequestIds = new HashSet<>();
+    private static Connection connection;
 
-    private final AtomicInteger requestIds = new AtomicInteger(1);
-    private final AtomicInteger mappingIds = new AtomicInteger(1);
-    private final AtomicInteger decisionIds = new AtomicInteger(1);
+    public QueueFlowServiceImpl() {
+        try {
+            connection = DBConnection.getConnection();
+        } catch (SQLException e) {
+            throw databaseError("connect to the database", e);
+        }
+    }
 
-    // Add a skill
-    public synchronized void addSkill(Skill skill) {
+    public void addSkill(Skill skill) {
         Objects.requireNonNull(skill, "Skill cannot be null");
+        synchronized (CONNECTION_LOCK) {
+            try (PreparedStatement select = connection.prepareStatement(
+                    "SELECT SkillID FROM Skill WHERE SkillID = ?")) {
+                select.setInt(1, skill.getSkillId());
+                try (ResultSet result = select.executeQuery()) {
+                    if (result.next()) {
+                        return;
+                    }
+                }
+            } catch (SQLException e) {
+                throw databaseError("check skill", e);
+            }
 
-        boolean exists = skills.stream()
-                .anyMatch(s -> s.getSkillId() == skill.getSkillId());
-
-        if (!exists) {
-            skills.add(skill);
+            try (PreparedStatement insert = connection.prepareStatement(
+                    "INSERT INTO Skill (SkillID, SkillName) VALUES (?, ?)")) {
+                insert.setInt(1, skill.getSkillId());
+                insert.setString(2, skill.getSkillName());
+                insert.executeUpdate();
+            } catch (SQLException e) {
+                throw databaseError("add skill", e);
+            }
         }
     }
 
-    // Register an agent and map skills
     @Override
-    public synchronized void RegisterAgent(Agent agent, List<Integer> skillIds) {
-
+    public void RegisterAgent(Agent agent, List<Integer> skillIds) {
         Objects.requireNonNull(agent, "Agent cannot be null");
+        List<Integer> requestedSkillIds = skillIds == null
+                ? Collections.emptyList() : skillIds;
 
-        if (skillIds == null) {
-            skillIds = Collections.emptyList();
-        }
+        synchronized (CONNECTION_LOCK) {
+            inTransaction("register agent", () -> {
+                try (PreparedStatement statement =
+                        connection.prepareStatement(
+                                "SELECT AgentID FROM Agent WHERE AgentID = ?")) {
+                    statement.setInt(1, agent.getAgentId());
+                    try (ResultSet result = statement.executeQuery()) {
+                        if (result.next()) {
+                            throw new IllegalArgumentException(
+                                    "Agent already registered.");
+                        }
+                    }
+                }
 
-        boolean agentExists = agents.stream()
-                .anyMatch(a -> a.getAgentId() == agent.getAgentId());
+                for (Integer skillId : requestedSkillIds) {
+                    if (skillId == null) {
+                        continue;
+                    }
+                    try (PreparedStatement statement =
+                            connection.prepareStatement(
+                                    "SELECT SkillID FROM Skill "
+                                            + "WHERE SkillID = ?")) {
+                        statement.setInt(1, skillId);
+                        try (ResultSet result = statement.executeQuery()) {
+                            if (!result.next()) {
+                                throw new IllegalArgumentException(
+                                        "Skill ID " + skillId
+                                                + " does not exist.");
+                            }
+                        }
+                    }
+                }
 
-        if (agentExists) {
-            throw new IllegalArgumentException("Agent already registered.");
-        }
+                try (PreparedStatement insertAgent =
+                        connection.prepareStatement(
+                                "INSERT INTO Agent "
+                                        + "(AgentID, FirstName, LastName, Status) "
+                                        + "VALUES (?, ?, ?, ?)")) {
+                    insertAgent.setInt(1, agent.getAgentId());
+                    insertAgent.setString(2, agent.getFirstName());
+                    insertAgent.setString(3, agent.getLastName());
+                    insertAgent.setString(4, agent.getStatus());
+                    insertAgent.executeUpdate();
+                }
 
-        for (Integer skillId : skillIds) {
-
-            if (skillId == null) {
-                continue;
-            }
-
-            boolean skillExists = skills.stream()
-                    .anyMatch(s -> s.getSkillId() == skillId);
-
-            if (!skillExists) {
-                throw new IllegalArgumentException(
-                        "Skill ID " + skillId + " does not exist.");
-            }
-        }
-
-        agents.add(agent);
-
-        for (Integer skillId : skillIds) {
-            if (skillId == null) {
-                continue;
-            }
-
-            mappings.add(new AgentSkill(
-                    mappingIds.getAndIncrement(),
-                    agent.getAgentId(),
-                    skillId,
-                    3
-            ));
+                try (PreparedStatement insertSkill =
+                        connection.prepareStatement(
+                                "INSERT INTO AgentSkill "
+                                        + "(AgentID, SkillID, ProficiencyLevel) "
+                                        + "VALUES (?, ?, ?)")) {
+                    for (Integer skillId : requestedSkillIds) {
+                        if (skillId == null) {
+                            continue;
+                        }
+                        insertSkill.setInt(1, agent.getAgentId());
+                        insertSkill.setInt(2, skillId);
+                        insertSkill.setInt(3, 3);
+                        insertSkill.addBatch();
+                    }
+                    insertSkill.executeBatch();
+                }
+                return null;
+            });
         }
     }
 
-    // Update agent availability
     @Override
-    public synchronized void UpdateAgentAvailability(
-            int agentId, String status) throws AgentNotFoundException {
-
-        Agent agent = findAgent(agentId);
-
-        if (status == null ||
-                !(status.equalsIgnoreCase("Available")
+    public void UpdateAgentAvailability(int agentId, String status)
+            throws AgentNotFoundException {
+        if (status == null
+                || !(status.equalsIgnoreCase("Available")
                 || status.equalsIgnoreCase("Busy")
                 || status.equalsIgnoreCase("Offline"))) {
-
             throw new IllegalArgumentException("Invalid agent status.");
         }
 
-        if ("Available".equalsIgnoreCase(status)
-                && hasActiveAssignment(agentId)) {
-            throw new IllegalStateException(
-                    "An agent with an active request cannot be marked Available.");
-        }
+        synchronized (CONNECTION_LOCK) {
+            Agent agent = findAgent(agentId, false);
+            if (agent == null) {
+                throw new AgentNotFoundException(
+                        "Agent " + agentId + " was not found.");
+            }
+            if ("Available".equalsIgnoreCase(status)
+                    && hasActiveAssignment(agentId)) {
+                throw new IllegalStateException(
+                        "An agent with an active request cannot be marked Available.");
+            }
 
-        agent.setStatus(status);
+            try (PreparedStatement update = connection.prepareStatement(
+                    "UPDATE Agent SET Status = ? WHERE AgentID = ?")) {
+                update.setString(1, status);
+                update.setInt(2, agentId);
+                update.executeUpdate();
+            } catch (SQLException e) {
+                throw databaseError("update agent availability", e);
+            }
 
-        if (!status.equalsIgnoreCase("Offline")) {
-            pauseReasons.remove(agentId);
+            if (!"Offline".equalsIgnoreCase(status)) {
+                PAUSE_REASONS.remove(agentId);
+            }
         }
     }
 
-    // Submit a new request
     @Override
-    public synchronized Request SubmitRequest(
-            int customerId,
-            int requiredSkillId,
-            String priority,
-            String channel) {
+    public Request SubmitRequest(int customerId, int requiredSkillId,
+                                 String priority, String channel) {
+        synchronized (CONNECTION_LOCK) {
+            if (!skillExists(requiredSkillId)) {
+                throw new IllegalArgumentException(
+                        "Skill ID " + requiredSkillId + " does not exist.");
+            }
+            if (priority == null
+                    || !(priority.equalsIgnoreCase("High")
+                    || priority.equalsIgnoreCase("Medium")
+                    || priority.equalsIgnoreCase("Low"))) {
+                throw new IllegalArgumentException("Invalid priority.");
+            }
+            if (channel == null
+                    || !(channel.equalsIgnoreCase("Call")
+                    || channel.equalsIgnoreCase("Chat"))) {
+                throw new IllegalArgumentException(
+                        "Invalid request channel.");
+            }
 
-        boolean skillExists = skills.stream()
-                .anyMatch(skill -> skill.getSkillId() == requiredSkillId);
-        if (!skillExists) {
-            throw new IllegalArgumentException(
-                    "Skill ID " + requiredSkillId + " does not exist.");
+            LocalDateTime receivedAt = LocalDateTime.now();
+            String sql = "INSERT INTO Request "
+                    + "(CustomerID, RequiredSkillID, Priority, Channel, "
+                    + "ReceivedAt, Status) VALUES (?, ?, ?, ?, ?, ?)";
+            try (PreparedStatement insert = connection.prepareStatement(
+                    sql, Statement.RETURN_GENERATED_KEYS)) {
+                insert.setInt(1, customerId);
+                insert.setInt(2, requiredSkillId);
+                insert.setString(3, priority);
+                insert.setString(4, channel);
+                insert.setTimestamp(5, Timestamp.valueOf(receivedAt));
+                insert.setString(6, "Queued");
+                insert.executeUpdate();
+                try (ResultSet keys = insert.getGeneratedKeys()) {
+                    if (!keys.next()) {
+                        throw new SQLException(
+                                "Database did not return a request ID.");
+                    }
+                    return createRequest(keys.getInt(1), customerId,
+                            requiredSkillId, priority, channel, receivedAt,
+                            "Queued");
+                }
+            } catch (SQLException e) {
+                throw databaseError("submit request", e);
+            }
         }
-
-        if (priority == null ||
-                !(priority.equalsIgnoreCase("High")
-                || priority.equalsIgnoreCase("Medium")
-                || priority.equalsIgnoreCase("Low"))) {
-
-            throw new IllegalArgumentException("Invalid priority.");
-        }
-
-        if (channel == null ||
-                !(channel.equalsIgnoreCase("Call")
-                || channel.equalsIgnoreCase("Chat"))) {
-
-            throw new IllegalArgumentException("Invalid request channel.");
-        }
-
-        int requestId = requestIds.getAndIncrement();
-
-        LocalDateTime receivedAt = LocalDateTime.now();
-
-        Request request;
-
-        if (channel.equalsIgnoreCase("Call")) {
-            request = new CallRequest(
-                    requestId,
-                    customerId,
-                    requiredSkillId,
-                    priority,
-                    receivedAt,
-                    "Queued"
-            );
-        } else {
-            request = new ChatRequest(
-                    requestId,
-                    customerId,
-                    requiredSkillId,
-                    priority,
-                    receivedAt,
-                    "Queued"
-            );
-        }
-
-        requests.add(request);
-
-        return request;
     }
 
-    // Find the best available agent
     @Override
-    public synchronized Agent RouteRequest(int requestId)
+    public Agent RouteRequest(int requestId)
             throws NoAgentsAvailableException {
-
-        Request request = findRequest(requestId);
-
-        if (!isRoutable(request)) {
-            throw new IllegalArgumentException(
-                    "Only queued or escalated requests can be routed.");
+        synchronized (CONNECTION_LOCK) {
+            try {
+                return inTransaction("route request", () -> {
+                    Request request = findRequest(requestId, true);
+                    if (request == null) {
+                        throw new IllegalArgumentException(
+                                "Request " + requestId + " was not found.");
+                    }
+                    if (!isRoutable(request)) {
+                        throw new IllegalArgumentException(
+                                "Only queued or escalated requests can be routed.");
+                    }
+                    Agent agent = findBestAgent(
+                            request.getRequiredSkillId());
+                    if (agent == null) {
+                        throw new NoAvailableAgentException();
+                    }
+                    assignWithinTransaction(request, agent);
+                    return agent;
+                });
+            } catch (NoAvailableAgentException e) {
+                throw new NoAgentsAvailableException(
+                        "No available agent has the required skill.");
+            }
         }
-
-        Agent bestAgent = agents.stream()
-
-                .filter(a -> "Available".equalsIgnoreCase(a.getStatus()))
-                .filter(a -> !hasActiveAssignment(a.getAgentId()))
-
-                .filter(a -> mappings.stream().anyMatch(m ->
-                        m.getAgentId() == a.getAgentId()
-                        && m.getSkillId() == request.getRequiredSkillId()))
-
-                .max(Comparator
-                        .comparingInt((Agent agent) ->
-                                mappings.stream()
-                                .filter(m ->
-                                        m.getAgentId() == agent.getAgentId()
-                                        && m.getSkillId() == request.getRequiredSkillId())
-                                .mapToInt(AgentSkill::getProficiencyLevel)
-                                .max()
-                                .orElse(0))
-                        .thenComparingInt((Agent agent) -> -agent.getAgentId()))
-
-                .orElseThrow(() -> new NoAgentsAvailableException(
-                        "No available agent has the required skill."));
-
-        assignInternally(request, bestAgent);
-
-        return bestAgent;
     }
 
-    // Manually assign an agent
     @Override
-    public synchronized void AssignAgent(int requestId, int agentId)
+    public void AssignAgent(int requestId, int agentId)
             throws AgentNotFoundException, NoAgentsAvailableException {
-
-        Request request = findRequest(requestId);
-        Agent agent = findAgent(agentId);
-
-        if (!isRoutable(request)) {
-            throw new IllegalArgumentException(
-                    "Only queued or escalated requests can be assigned.");
+        synchronized (CONNECTION_LOCK) {
+            try {
+                inTransaction("assign agent", () -> {
+                    Request request = findRequest(requestId, true);
+                    if (request == null) {
+                        throw new IllegalArgumentException(
+                                "Request " + requestId + " was not found.");
+                    }
+                    if (!isRoutable(request)) {
+                        throw new IllegalArgumentException(
+                                "Only queued or escalated requests can be assigned.");
+                    }
+                    Agent agent = findAgent(agentId, true);
+                    if (agent == null) {
+                        throw new MissingAgentException();
+                    }
+                    if (!"Available".equalsIgnoreCase(agent.getStatus())
+                            || hasActiveAssignment(agentId)) {
+                        throw new NoAvailableAgentException();
+                    }
+                    if (!agentHasSkill(agentId,
+                            request.getRequiredSkillId())) {
+                        throw new NoAvailableAgentException(
+                                "Agent does not have the required skill.");
+                    }
+                    assignWithinTransaction(request, agent);
+                    return null;
+                });
+            } catch (MissingAgentException e) {
+                throw new AgentNotFoundException(
+                        "Agent " + agentId + " was not found.");
+            } catch (NoAvailableAgentException e) {
+                throw new NoAgentsAvailableException(e.getMessage());
+            }
         }
-
-        if (!"Available".equalsIgnoreCase(agent.getStatus())
-                || hasActiveAssignment(agentId)) {
-            throw new NoAgentsAvailableException(
-                    "Selected agent is not available.");
-        }
-
-        boolean hasRequiredSkill = mappings.stream()
-                .anyMatch(m ->
-                        m.getAgentId() == agentId
-                        && m.getSkillId() == request.getRequiredSkillId());
-
-        if (!hasRequiredSkill) {
-            throw new NoAgentsAvailableException(
-                    "Agent does not have the required skill.");
-        }
-
-        assignInternally(request, agent);
     }
 
-    // Common assignment logic
-    private void assignInternally(Request request, Agent agent) {
-
-        if (!activeRequestIds.add(request.getRequestId())) {
-            throw new IllegalStateException(
-                    "Request already has an active assignment.");
-        }
-
-        agent.setStatus("Busy");
-        request.setStatus("Assigned");
-
-        int waitingTime = (int) Math.max(
-                0,
-                Duration.between(
-                        request.getReceivedAt(),
-                        LocalDateTime.now()
-                ).getSeconds()
-        );
-
-        RoutingDecision decision = new RoutingDecision(
-                decisionIds.getAndIncrement(),
-                request.getRequestId(),
-                agent.getAgentId(),
-                LocalDateTime.now(),
-                waitingTime
-        );
-
-        decisions.add(decision);
-    }
-
-    // Complete a request and release its assigned agent
     @Override
-    public synchronized void CompleteRequest(int requestId)
+    public void CompleteRequest(int requestId)
             throws AgentNotFoundException {
+        synchronized (CONNECTION_LOCK) {
+            try {
+                inTransaction("complete request", () -> {
+                    Request request = findRequest(requestId, true);
+                    if (request == null) {
+                        throw new IllegalArgumentException(
+                                "Request " + requestId + " was not found.");
+                    }
+                    if (!"Assigned".equalsIgnoreCase(request.getStatus())) {
+                        throw new IllegalArgumentException(
+                                "Only assigned requests can be completed.");
+                    }
 
-        Request request = findRequest(requestId);
+                    RoutingDecision decision = findLatestDecision(requestId);
+                    if (decision == null) {
+                        throw new IllegalStateException(
+                                "No routing decision found for this request.");
+                    }
+                    Agent agent = findAgent(decision.getAgentId(), true);
+                    if (agent == null) {
+                        throw new MissingAgentException();
+                    }
 
-        if (!"Assigned".equalsIgnoreCase(request.getStatus())
-                || !activeRequestIds.contains(requestId)) {
-            throw new IllegalArgumentException(
-                    "Only assigned requests can be completed.");
+                    try (PreparedStatement updateRequest =
+                            connection.prepareStatement(
+                                    "UPDATE Request SET Status = ? "
+                                            + "WHERE RequestID = ? "
+                                            + "AND Status = ?")) {
+                        updateRequest.setString(1, "Resolved");
+                        updateRequest.setInt(2, requestId);
+                        updateRequest.setString(3, "Assigned");
+                        if (updateRequest.executeUpdate() != 1) {
+                            throw new IllegalStateException(
+                                    "Request status changed during completion.");
+                        }
+                    }
+                    try (PreparedStatement updateAgent =
+                            connection.prepareStatement(
+                                    "UPDATE Agent SET Status = ? "
+                                            + "WHERE AgentID = ?")) {
+                        updateAgent.setString(1, "Available");
+                        updateAgent.setInt(2, agent.getAgentId());
+                        updateAgent.executeUpdate();
+                    }
+                    return null;
+                });
+            } catch (MissingAgentException e) {
+                throw new AgentNotFoundException(
+                        "Agent for request " + requestId + " was not found.");
+            }
         }
-
-        RoutingDecision decision = decisions.stream()
-                .filter(d -> d.getRequestId() == requestId)
-                .max(Comparator.comparingInt(
-                        RoutingDecision::getDecisionId))
-                .orElseThrow(() -> new IllegalStateException(
-                        "No routing decision found for this request."));
-
-        Agent agent = findAgent(decision.getAgentId());
-
-        request.setStatus("Resolved");
-        activeRequestIds.remove(requestId);
-        agent.setStatus("Available");
     }
 
-    // Escalate a request
     @Override
-    public synchronized void EscalateRequest(int requestId, String reason) {
-
-        Request request = findRequest(requestId);
-
+    public void EscalateRequest(int requestId, String reason) {
         if (reason == null || reason.trim().isEmpty()) {
             throw new IllegalArgumentException(
                     "Escalation reason cannot be empty.");
         }
-
-        if ("Escalated".equalsIgnoreCase(request.getStatus())) {
-            return;
+        synchronized (CONNECTION_LOCK) {
+            Request request = findRequest(requestId, false);
+            if (request == null) {
+                throw new IllegalArgumentException(
+                        "Request " + requestId + " was not found.");
+            }
+            if ("Escalated".equalsIgnoreCase(request.getStatus())) {
+                return;
+            }
+            if (!"Queued".equalsIgnoreCase(request.getStatus())
+                    || Duration.between(request.getReceivedAt(),
+                            LocalDateTime.now()).compareTo(
+                                    Duration.ofSeconds(
+                                            DEFAULT_SLA_TARGET_SECONDS)) <= 0) {
+                throw new IllegalArgumentException(
+                        "Only queued requests that exceeded the SLA can be escalated.");
+            }
+            try (PreparedStatement update = connection.prepareStatement(
+                    "UPDATE Request SET Priority = ?, Status = ? "
+                            + "WHERE RequestID = ? AND Status = ?")) {
+                update.setString(1, "High");
+                update.setString(2, "Escalated");
+                update.setInt(3, requestId);
+                update.setString(4, "Queued");
+                if (update.executeUpdate() != 1) {
+                    throw new IllegalArgumentException(
+                            "Request status changed before escalation.");
+                }
+            } catch (SQLException e) {
+                throw databaseError("escalate request", e);
+            }
+            System.out.println(
+                    "Request " + requestId + " escalated. Reason: " + reason);
         }
-
-        if (!"Queued".equalsIgnoreCase(request.getStatus())
-                || Duration.between(request.getReceivedAt(), LocalDateTime.now())
-                        .compareTo(Duration.ofSeconds(
-                                DEFAULT_SLA_TARGET_SECONDS)) <= 0) {
-            throw new IllegalArgumentException(
-                    "Only queued requests that exceeded the SLA can be escalated.");
-        }
-
-        request.setPriority("High");
-        request.setStatus("Escalated");
-
-        System.out.println(
-                "Request " + requestId + " escalated. Reason: " + reason);
     }
 
-    // Pause an agent
     @Override
-    public synchronized void PauseAgent(
-            int agentId, String reason) throws AgentNotFoundException {
-
-        Agent agent = findAgent(agentId);
-
+    public void PauseAgent(int agentId, String reason)
+            throws AgentNotFoundException {
         if (reason == null || reason.trim().isEmpty()) {
             throw new IllegalArgumentException(
                     "Pause reason cannot be empty.");
         }
-
-        agent.setStatus("Offline");
-        pauseReasons.put(agentId, reason);
+        synchronized (CONNECTION_LOCK) {
+            Agent agent = findAgent(agentId, false);
+            if (agent == null) {
+                throw new AgentNotFoundException(
+                        "Agent " + agentId + " was not found.");
+            }
+            try (PreparedStatement update = connection.prepareStatement(
+                    "UPDATE Agent SET Status = ? WHERE AgentID = ?")) {
+                update.setString(1, "Offline");
+                update.setInt(2, agentId);
+                update.executeUpdate();
+                PAUSE_REASONS.put(agentId, reason);
+            } catch (SQLException e) {
+                throw databaseError("pause agent", e);
+            }
+        }
     }
 
-    // Find agent by ID
-    private Agent findAgent(int id) throws AgentNotFoundException {
-
-        return agents.stream()
-                .filter(a -> a.getAgentId() == id)
-                .findFirst()
-                .orElseThrow(() -> new AgentNotFoundException(
-                        "Agent " + id + " was not found."));
+    public List<Agent> getAgents() {
+        synchronized (CONNECTION_LOCK) {
+            List<Agent> agents = new ArrayList<>();
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT AgentID, FirstName, LastName, Status "
+                            + "FROM Agent ORDER BY AgentID");
+                 ResultSet result = statement.executeQuery()) {
+                while (result.next()) {
+                    agents.add(mapAgent(result));
+                }
+                return agents;
+            } catch (SQLException e) {
+                throw databaseError("read agents", e);
+            }
+        }
     }
 
-    // Find request by ID
-    private Request findRequest(int id) {
-
-        return requests.stream()
-                .filter(r -> r.getRequestId() == id)
-                .findFirst()
-                .orElseThrow(() -> new IllegalArgumentException(
-                        "Request " + id + " was not found."));
+    public List<Request> getRequests() {
+        synchronized (CONNECTION_LOCK) {
+            List<Request> requests = new ArrayList<>();
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT RequestID, CustomerID, RequiredSkillID, Priority, "
+                            + "Channel, ReceivedAt, Status FROM Request "
+                            + "ORDER BY RequestID");
+                 ResultSet result = statement.executeQuery()) {
+                while (result.next()) {
+                    requests.add(mapRequest(result));
+                }
+                return requests;
+            } catch (SQLException e) {
+                throw databaseError("read requests", e);
+            }
+        }
     }
 
-    private boolean hasActiveAssignment(int agentId) {
-        return decisions.stream().anyMatch(decision ->
-                decision.getAgentId() == agentId
-                        && activeRequestIds.contains(decision.getRequestId()));
+    public List<Skill> getSkills() {
+        synchronized (CONNECTION_LOCK) {
+            List<Skill> skills = new ArrayList<>();
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT SkillID, SkillName FROM Skill ORDER BY SkillID");
+                 ResultSet result = statement.executeQuery()) {
+                while (result.next()) {
+                    skills.add(new Skill(result.getInt("SkillID"),
+                            result.getString("SkillName")));
+                }
+                return skills;
+            } catch (SQLException e) {
+                throw databaseError("read skills", e);
+            }
+        }
     }
 
-    private boolean isRoutable(Request request) {
-        String status = request.getStatus();
-        return !activeRequestIds.contains(request.getRequestId())
-                && ("Queued".equalsIgnoreCase(status)
-                || "Escalated".equalsIgnoreCase(status));
+    public List<RoutingDecision> getDecisions() {
+        synchronized (CONNECTION_LOCK) {
+            List<RoutingDecision> decisions = new ArrayList<>();
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT DecisionID, RequestID, AgentID, RoutedAt, "
+                            + "WaitSeconds FROM RoutingDecision "
+                            + "ORDER BY DecisionID");
+                 ResultSet result = statement.executeQuery()) {
+                while (result.next()) {
+                    decisions.add(mapDecision(result));
+                }
+                return decisions;
+            } catch (SQLException e) {
+                throw databaseError("read routing decisions", e);
+            }
+        }
     }
 
-    // Return copies of stored collections
-    public synchronized List<Agent> getAgents() {
-        return new ArrayList<>(agents);
+    public Map<Integer, String> getPauseReasons() {
+        synchronized (CONNECTION_LOCK) {
+            return new HashMap<>(PAUSE_REASONS);
+        }
+    }
+                                     //Entire flow 
+
+    private static Agent findBestAgent(int skillId) throws SQLException {
+        String sql = "SELECT A.AgentID, A.FirstName, A.LastName, A.Status "
+                + "FROM Agent A JOIN AgentSkill ASk "
+                + "ON A.AgentID = ASk.AgentID "
+                + "WHERE A.Status = ? AND ASk.SkillID = ? "
+                + "AND NOT EXISTS (SELECT 1 FROM RoutingDecision RD "
+                + "JOIN Request R ON R.RequestID = RD.RequestID "
+                + "WHERE RD.AgentID = A.AgentID AND R.Status = ?) "
+                + "ORDER BY ASk.ProficiencyLevel DESC, A.AgentID ASC "
+                + "LIMIT 1 FOR UPDATE";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, "Available");
+            statement.setInt(2, skillId);
+            statement.setString(3, "Assigned");
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? mapAgent(result) : null;
+            }
+        }
     }
 
-    public synchronized List<Request> getRequests() {
-        return new ArrayList<>(requests);
+    private static void assignWithinTransaction(
+            Request request, Agent agent) throws SQLException {
+        LocalDateTime routedAt = LocalDateTime.now();
+        int waitSeconds = (int) Math.max(0,
+                Duration.between(request.getReceivedAt(), routedAt)
+                        .getSeconds());
+
+        try (PreparedStatement updateRequest = connection.prepareStatement(
+                "UPDATE Request SET Status = ? WHERE RequestID = ? "
+                        + "AND Status IN (?, ?)")) {
+            updateRequest.setString(1, "Assigned");
+            updateRequest.setInt(2, request.getRequestId());
+            updateRequest.setString(3, "Queued");
+            updateRequest.setString(4, "Escalated");
+            if (updateRequest.executeUpdate() != 1) {
+                throw new IllegalArgumentException(
+                        "Request is no longer available for assignment.");
+            }
+        }
+        try (PreparedStatement updateAgent = connection.prepareStatement(
+                "UPDATE Agent SET Status = ? WHERE AgentID = ? "
+                        + "AND Status = ?")) {
+            updateAgent.setString(1, "Busy");
+            updateAgent.setInt(2, agent.getAgentId());
+            updateAgent.setString(3, "Available");
+            if (updateAgent.executeUpdate() != 1) {
+                throw new NoAvailableAgentException();
+            }
+        }
+        try (PreparedStatement insertDecision = connection.prepareStatement(
+                "INSERT INTO RoutingDecision "
+                        + "(RequestID, AgentID, RoutedAt, WaitSeconds) "
+                        + "VALUES (?, ?, ?, ?)")) {
+            insertDecision.setInt(1, request.getRequestId());
+            insertDecision.setInt(2, agent.getAgentId());
+            insertDecision.setTimestamp(3, Timestamp.valueOf(routedAt));
+            insertDecision.setInt(4, waitSeconds);
+            insertDecision.executeUpdate();
+        }
     }
 
-    public synchronized List<Skill> getSkills() {
-        return new ArrayList<>(skills);
+    private static Request findRequest(int requestId, boolean forUpdate) {
+        String sql = "SELECT RequestID, CustomerID, RequiredSkillID, "
+                + "Priority, Channel, ReceivedAt, Status FROM Request "
+                + "WHERE RequestID = ?" + (forUpdate ? " FOR UPDATE" : "");
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setInt(1, requestId);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? mapRequest(result) : null;
+            }
+        } catch (SQLException e) {
+            throw databaseError("find request", e);
+        }
     }
 
-    public synchronized List<RoutingDecision> getDecisions() {
-        return new ArrayList<>(decisions);
+    private static Agent findAgent(int agentId, boolean forUpdate) {
+        String sql = "SELECT AgentID, FirstName, LastName, Status FROM Agent "
+                + "WHERE AgentID = ?" + (forUpdate ? " FOR UPDATE" : "");
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setInt(1, agentId);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? mapAgent(result) : null;
+            }
+        } catch (SQLException e) {
+            throw databaseError("find agent", e);
+        }
     }
 
-    public synchronized Map<Integer, String> getPauseReasons() {
-        return new HashMap<>(pauseReasons);
+    private static RoutingDecision findLatestDecision(int requestId)
+            throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT DecisionID, RequestID, AgentID, RoutedAt, "
+                        + "WaitSeconds FROM RoutingDecision "
+                        + "WHERE RequestID = ? ORDER BY DecisionID DESC "
+                        + "LIMIT 1")) {
+            statement.setInt(1, requestId);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? mapDecision(result) : null;
+            }
+        }
+    }
+
+    private static boolean hasActiveAssignment(int agentId) {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT 1 FROM RoutingDecision RD "
+                        + "JOIN Request R ON R.RequestID = RD.RequestID "
+                        + "WHERE RD.AgentID = ? AND R.Status = ? LIMIT 1")) {
+            statement.setInt(1, agentId);
+            statement.setString(2, "Assigned");
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next();
+            }
+        } catch (SQLException e) {
+            throw databaseError("check active assignment", e);
+        }
+    }
+
+    private static boolean agentHasSkill(int agentId, int skillId)
+            throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT 1 FROM AgentSkill "
+                        + "WHERE AgentID = ? AND SkillID = ? LIMIT 1")) {
+            statement.setInt(1, agentId);
+            statement.setInt(2, skillId);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next();
+            }
+        }
+    }
+
+    private static boolean skillExists(int skillId) {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT 1 FROM Skill WHERE SkillID = ?")) {
+            statement.setInt(1, skillId);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next();
+            }
+        } catch (SQLException e) {
+            throw databaseError("check skill", e);
+        }
+    }
+
+    private static <T> T inTransaction(
+            String operation, SqlOperation<T> work) {
+        boolean originalAutoCommit;
+        try {
+            originalAutoCommit = connection.getAutoCommit();
+            connection.setAutoCommit(false);
+        } catch (SQLException e) {
+            throw databaseError("start " + operation, e);
+        }
+
+        RuntimeException failure = null;
+        try {
+            T result = work.execute();
+            connection.commit();
+            return result;
+        } catch (SQLException e) {
+            rollback(e);
+            failure = databaseError(operation, e);
+            throw failure;
+        } catch (RuntimeException e) {
+            rollback(e);
+            failure = e;
+            throw e;
+        } finally {
+            try {
+                connection.setAutoCommit(originalAutoCommit);
+            } catch (SQLException e) {
+                if (failure == null) {
+                    throw databaseError("restore connection state after "
+                            + operation, e);
+                }
+                failure.addSuppressed(e);
+            }
+        }
+    }
+
+    private static void rollback(Throwable failure) {
+        try {
+            connection.rollback();
+        } catch (SQLException rollbackFailure) {
+            failure.addSuppressed(rollbackFailure);
+        }
+    }
+
+    private static Agent mapAgent(ResultSet result) throws SQLException {
+        return new Agent(result.getInt("AgentID"),
+                result.getString("FirstName"),
+                result.getString("LastName"),
+                result.getString("Status"));
+    }
+
+    private static Request mapRequest(ResultSet result) throws SQLException {
+        Timestamp receivedAt = result.getTimestamp("ReceivedAt");
+        return createRequest(result.getInt("RequestID"),
+                result.getInt("CustomerID"),
+                result.getInt("RequiredSkillID"),
+                result.getString("Priority"),
+                result.getString("Channel"),
+                receivedAt.toLocalDateTime(),
+                result.getString("Status"));
+    }
+
+    private static Request createRequest(
+            int requestId, int customerId, int skillId, String priority,
+            String channel, LocalDateTime receivedAt, String status) {
+        if ("Call".equalsIgnoreCase(channel)) {
+            return new CallRequest(requestId, customerId, skillId, priority,
+                    receivedAt, status);
+        }
+        if ("Chat".equalsIgnoreCase(channel)) {
+            return new ChatRequest(requestId, customerId, skillId, priority,
+                    receivedAt, status);
+        }
+        if ("Email".equalsIgnoreCase(channel)) {
+            return new EmailRequest(requestId, customerId, skillId, priority,
+                    receivedAt, status);
+        }
+        throw new IllegalStateException(
+                "Unsupported request channel in database: " + channel);
+    }
+
+    private static RoutingDecision mapDecision(ResultSet result)
+            throws SQLException {
+        return new RoutingDecision(result.getInt("DecisionID"),
+                result.getInt("RequestID"),
+                result.getInt("AgentID"),
+                result.getTimestamp("RoutedAt").toLocalDateTime(),
+                result.getInt("WaitSeconds"));
+    }
+
+    private static boolean isRoutable(Request request) {
+        return "Queued".equalsIgnoreCase(request.getStatus())
+                || "Escalated".equalsIgnoreCase(request.getStatus());
+    }
+
+    private static IllegalStateException databaseError(
+            String operation, SQLException cause) {
+        return new IllegalStateException(
+                "Could not " + operation + ": " + cause.getMessage(), cause);
+    }
+
+    @FunctionalInterface
+    private interface SqlOperation<T> {
+        T execute() throws SQLException;
+    }
+
+    private static final class NoAvailableAgentException
+            extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        private NoAvailableAgentException() {
+            super("Selected agent is not available.");
+        }
+
+        private NoAvailableAgentException(String message) {
+            super(message);
+        }
+    }
+
+    private static final class MissingAgentException
+            extends RuntimeException {
+        private static final long serialVersionUID = 1L;
     }
 }
